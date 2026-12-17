@@ -166,7 +166,7 @@
           <i class="fa-solid fa-user-plus"></i> ADD CUSTOMER
         </button>
         <button id="resetBtn" class="w-full bg-red-50 hover:bg-red-100 text-red-600 py-2 rounded-lg font-semibold text-sm border border-red-200 transition">
-          <i class="fa-solid fa-rotate-left"></i> RESET ALL QUEUES
+          <i class="fa-solid fa-rotate-left"></i> RESET ALL QUEUES (ENCODING + LOAN)
         </button>
         <div class="mt-4 pt-4 border-t">
           <button onclick="window.open('public-display.html','_blank')" class="w-full bg-slate-50 hover:bg-slate-100 py-2 rounded-lg text-sm">
@@ -195,7 +195,7 @@
             </thead>
             <tbody id="queueBody">
               <tr>
-                <td colspan="5" class="py-8 text-center text-slate-400">No customers in queue</td>
+                <td colspan="6" class="py-8 text-center text-slate-400">No customers in queue</td>
               </tr>
             </tbody>
           </table>
@@ -281,6 +281,26 @@
       }[ch]));
     }
 
+    // Prevent duplicate active entries only within the same service.
+    // A customer may have one active Encoding entry and one active Loan entry at the same time.
+    function normalizeCustomerName(value) {
+      return String(value || '').trim().replace(/\\s+/g, ' ').toLocaleLowerCase();
+    }
+
+    async function findActiveCustomerDuplicate(name, service) {
+      const [queueResult, servingResult] = await Promise.all([
+        sb.from('queue').select('name, token, service'),
+        sb.from('calls').select('name, token, service').eq('status', 'serving')
+      ]);
+
+      if (queueResult.error) throw queueResult.error;
+      if (servingResult.error) throw servingResult.error;
+
+      const wanted = normalizeCustomerName(name);
+      return [...(queueResult.data || []), ...(servingResult.data || [])]
+        .find(row => row.service === service && normalizeCustomerName(row.name) === wanted) || null;
+    }
+
     // Generate the next token for the selected service (E for Encoding, L for Loan)
     async function getNextToken(service) {
       const [{ data: q, error: qErr }, { data: c, error: cErr }] = await Promise.all([
@@ -326,6 +346,14 @@
 
       btnSave.disabled = true;
       try {
+        const duplicate = await findActiveCustomerDuplicate(name, service);
+        if (duplicate) {
+          throw new Error(
+            `${duplicate.name} already has an active ${duplicate.service} entry (${duplicate.token}). ` +
+            `Please use the existing queue entry for this service.`
+          );
+        }
+
         const token = await getNextToken(service);
         const { data: lastRows, error: posErr } = await sb.from('queue')
           .select('position')
@@ -456,21 +484,33 @@
       }
     });
 
-    // Reset Encoding only. Loan queue and Loan call history are untouched.
+    // RESET BOTH QUEUES: clear Encoding + Loan waiting records and call history.
+    // Both token counters restart at 001 after a successful reset.
     resetBtn.addEventListener('click', async () => {
-      if (!confirm('⚠️ RESET ENCODING QUEUE ONLY?\\n\\nEncoding tokens will start again at E001.\\nLoan queue and Loan history will NOT be changed.')) return;
+      if (!confirm('⚠️ RESET ALL QUEUES?\n\nThis will delete ALL waiting Encoding and Loan customers,\nclear the current serving customer and recently served history,\nand restart tokens at E001 and L001.\n\nThis cannot be undone.')) return;
       resetBtn.disabled = true;
       try {
-        const { error: qErr } = await sb.from('queue').delete().eq('service', 'Encoding');
+        const services = ['Encoding', 'MAGCOOP Loan'];
+
+        const { error: qErr } = await sb.from('queue')
+          .delete()
+          .in('service', services);
         if (qErr) throw qErr;
-        const { error: cErr } = await sb.from('calls').delete().eq('service', 'Encoding');
+
+        const { error: cErr } = await sb.from('calls')
+          .delete()
+          .in('service', services);
         if (cErr) throw cErr;
+
+        // Restart both independent token sequences.
         tokenOffsets.Encoding = 1;
+        tokenOffsets['MAGCOOP Loan'] = 1;
         currentServing = null;
+
         await load();
-        alert('✅ Encoding queue reset. Loan records were not changed.');
+        alert('✅ All queues reset successfully. Encoding starts at E001 and Loan starts at L001.');
       } catch (err) {
-        alert('Reset failed: ' + err.message);
+        alert('Reset failed: ' + err.message + '\nPlease check your Supabase permissions and try again.');
       } finally {
         resetBtn.disabled = false;
       }
@@ -527,10 +567,10 @@
           callAgainBtn.disabled = true;
         }
 
-        // Active queue rows include an individual CALL button and REMOVE button
+        // Active queue rows include continuous display numbering, an individual CALL button and REMOVE button
         const body = document.getElementById('queueBody');
         if (!queue.length) {
-          body.innerHTML = '<tr><td colspan="6" class="py-8 text-center text-slate-400">No Encoding customers in queue</td></tr>';
+          body.innerHTML = '<tr><td colspan="6" class="py-8 text-center text-slate-400">No customers in queue</td></tr>';
         } else {
           body.innerHTML = queue.map((row, index) => `
             <tr class="border-b ${index === 0 ? 'bg-primary/5 font-semibold' : ''}">
