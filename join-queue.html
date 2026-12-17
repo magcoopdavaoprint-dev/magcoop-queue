@@ -179,51 +179,8 @@
         </div>
       </div>
     </div>
-    
-    <!-- Confirmation Dialog — Loan -->
-    <div id="confirmDialogLoan" class="hidden fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-      <div class="bg-white rounded-2xl shadow-2xl p-6 max-w-sm w-full">
-        <div class="text-4xl mb-3">📝</div>
-        <h3 class="text-xl font-bold text-magcoop-loan mb-4">Ready to Join Queue</h3>
-        
-        <div class="text-left mb-4">
-          <div class="bg-gray-50 rounded-xl p-4">
-            <p class="font-semibold text-gray-800 mb-2">Step 1: Choose & Install</p>
-            <p class="text-sm text-gray-600 mb-3">Download the MAGCOOP app from the store</p>
-            <div class="flex flex-col gap-2 mb-4">
-              <a href="https://play.google.com/store/apps/details?id=com.magcoop.online" target="_blank" rel="noopener"
-                 class="store-link bg-green-500 hover:bg-green-600 text-white">
-                ▶️ Google PlayStore
-              </a>
-              <a href="https://apps.apple.com/ph/app/magcoop-online/id6757223527" target="_blank" rel="noopener"
-                 class="store-link bg-gray-800 hover:bg-black text-white">
-                🍎 App Store
-              </a>
-            </div>
-            
-            <p class="font-semibold text-gray-800 mb-2">Step 2: Create Your Account</p>
-            <p class="text-sm text-gray-600 mb-4">Open the app → Sign in with Google → Register</p>
-            
-            <p class="font-semibold text-gray-800 mb-2">Step 3: Return & Proceed</p>
-            <p class="text-sm text-gray-600">Come back → Check box → Click "Proceed"</p>
-          </div>
-        </div>
-        
-        <label class="flex items-start gap-2 mb-5 text-left cursor-pointer">
-          <input type="checkbox" id="appInstalledLoan" class="mt-1 w-4 h-4 accent-magcoop-loan" />
-          <span class="text-sm text-gray-700">I have installed the app and created my account ✅</span>
-        </label>
-        
-        <div class="flex gap-3">
-          <button id="cancelBtnLoan" class="flex-1 bg-gray-200 hover:bg-gray-300 text-gray-800 font-bold py-2 rounded-xl transition">
-            Cancel
-          </button>
-          <button id="confirmBtnLoan" class="flex-1 bg-magcoop-loan text-white font-bold py-2 rounded-xl transition btn-disabled" disabled>
-            Proceed
-          </button>
-        </div>
-      </div>
-    </div>
+
+
     
     <!-- Success Section -->
     <div id="successSection" class="hidden">
@@ -260,10 +217,6 @@
     const cancelBtn = document.getElementById('cancelBtn');
     const appInstalled = document.getElementById('appInstalled');
     
-    const confirmDialogLoan = document.getElementById('confirmDialogLoan');
-    const confirmBtnLoan = document.getElementById('confirmBtnLoan');
-    const cancelBtnLoan = document.getElementById('cancelBtnLoan');
-    const appInstalledLoan = document.getElementById('appInstalledLoan');
     
     const showToken = document.getElementById('showToken');
     const showName = document.getElementById('showName');
@@ -284,7 +237,6 @@
     // Store original button texts
     const submitBtnText = submitBtn.innerHTML;
     const confirmBtnText = confirmBtn.innerHTML;
-    const confirmBtnLoanText = confirmBtnLoan.innerHTML;
     
     // Helper: Set loading state
     function setLoading(btn, originalText, isLoading) {
@@ -305,10 +257,6 @@
       confirmBtn.classList.toggle('btn-disabled', !appInstalled.checked || isSubmitting);
     });
     
-    appInstalledLoan.addEventListener('change', () => {
-      confirmBtnLoan.disabled = !appInstalledLoan.checked || isSubmitting;
-      confirmBtnLoan.classList.toggle('btn-disabled', !appInstalledLoan.checked || isSubmitting);
-    });
     
     function selectService(type) {
       if (isSubmitting) return;
@@ -415,7 +363,25 @@
       }
     }
     
+    function normalizeNickname(value) {
+      return String(value || '').trim().replace(/\\s+/g, '').toLocaleLowerCase();
+    }
+
+    // Check duplicates only within the selected service. A customer may join Encoding and Loan simultaneously.
+    async function findActiveNicknameDuplicate(nickname, service) {
+      const [queueResult, servingResult] = await Promise.all([
+        sb.from('queue').select('name, token, service'),
+        sb.from('calls').select('name, token, service').eq('status', 'serving')
+      ]);
+      if (queueResult.error) throw queueResult.error;
+      if (servingResult.error) throw servingResult.error;
+      const wanted = normalizeNickname(nickname);
+      return [...(queueResult.data || []), ...(servingResult.data || [])]
+        .find(row => row.service === service && normalizeNickname(row.name) === wanted) || null;
+    }
+
     async function submitToQueue() {
+      if (isSubmitting) return;
       let nickname = nicknameInput.value.trim();
       
       if (/\s/.test(nickname)) {
@@ -439,15 +405,22 @@
         return;
       }
       
-      submitBtn.disabled = true;
-      submitBtn.textContent = 'Submitting...';
-      statusText.textContent = 'Saving to queue...';
+      isSubmitting = true;
+      setLoading(submitBtn, submitBtnText, true);
+      setLoading(confirmBtn, confirmBtnText, true);
+      statusText.textContent = 'Checking nickname and saving to queue...';
       statusText.style.color = 'inherit';
-      
+
       try {
+        const duplicate = await findActiveNicknameDuplicate(nickname, selectedService);
+        if (duplicate) {
+          throw new Error(`Nickname "${duplicate.name}" is already active in ${duplicate.service} (${duplicate.token}). Please use your existing queue entry.`);
+        }
+
         const token = await getNextToken();
-        const { count } = await sb.from('queue').select('*', { count: 'exact', head: true });
-        
+        const { count, error: countError } = await sb.from('queue').select('*', { count: 'exact', head: true });
+        if (countError) throw countError;
+
         const { error } = await sb.from('queue').insert({
           token,
           name: nickname,
@@ -487,15 +460,21 @@
       } catch (err) {
         statusText.textContent = '❌ ' + err.message;
         statusText.style.color = '#ef4444';
+        isSubmitting = false;
+        setLoading(submitBtn, submitBtnText, false);
+        setLoading(confirmBtn, confirmBtnText, false);
+        confirmBtn.disabled = !appInstalled.checked;
+        confirmBtn.classList.toggle('btn-disabled', confirmBtn.disabled);
+        confirmDialog.classList.add('hidden');
         submitBtn.disabled = false;
-        submitBtn.textContent = '✅ Submit to Queue';
+        submitBtn.classList.remove('btn-disabled');
       }
     }
     
     function showConfirmDialog() {
       // Validate input first
       let nickname = nicknameInput.value.trim();
-      if (/\s/.test(nickname)) {
+      if (/\\s/.test(nickname)) {
         statusText.textContent = '❌ Spaces not allowed! Enter one nickname only';
         statusText.style.color = '#ef4444';
         nicknameInput.classList.add('input-error');
@@ -513,26 +492,38 @@
         statusText.style.color = '#ef4444';
         return;
       }
-      
-      // Only show discount dialog for Encoding — skip straight to submit for Loan
+
+      if (isSubmitting) return;
+
       if (selectedService === 'Encoding') {
+        submitBtn.disabled = true;
+        submitBtn.classList.add('btn-disabled');
         confirmDialog.classList.remove('hidden');
       } else {
+        // Existing MAGCOOP members can join the Loans queue directly.
+        // No app download or account-registration prompt is needed.
         submitToQueue();
       }
     }
-    
+
     submitBtn.addEventListener('click', showConfirmDialog);
     nicknameInput.addEventListener('keydown', e => {
       if (e.key === 'Enter') showConfirmDialog();
     });
     
-    confirmBtn.addEventListener('click', submitToQueue);
+    confirmBtn.addEventListener('click', () => {
+      if (!appInstalled.checked || isSubmitting) return;
+      submitToQueue();
+    });
+
+
     cancelBtn.addEventListener('click', () => {
+      if (isSubmitting) return;
       confirmDialog.classList.add('hidden');
       submitBtn.disabled = false;
-      submitBtn.textContent = '✅ Submit to Queue';
+      submitBtn.classList.remove('btn-disabled');
     });
+
   </script>
 </body>
 </html>
